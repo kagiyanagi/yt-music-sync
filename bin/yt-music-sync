@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+#
+# yt-music-sync: mirror your YouTube playlists to a local Opus music library.
+#
+#   * Downloads native best-quality audio (Opus, no re-encoding) with embedded
+#     metadata and cover art that Amberol and other local players read.
+#   * Keeps one self-contained folder per playlist under $LIBRARY.
+#   * Uses a per-playlist .archive.txt, so new videos download on the next run
+#     and removing a video from the YouTube playlist never deletes your local
+#     copy.
+#   * Discovers your playlists and appends new ones to playlists.txt. It never
+#     removes lines, so a deleted YouTube playlist stays mirrored.
+#
+# Usage:
+#   yt-music-sync            # full sync (discover and download)
+#   yt-music-sync --list     # only print discovered playlists, download nothing
+#
+# Edit the CONFIG block below to suit your setup.
+
+set -uo pipefail
+
+# ----------------------------- CONFIG ---------------------------------------
+LIBRARY="${YTMS_LIBRARY:-$HOME/Music/YouTube}"   # where playlists are saved
+BROWSER="${YTMS_BROWSER:-firefox}"               # browser to read cookies from
+PLAYLISTS_FILE="$LIBRARY/playlists.txt"          # one playlist URL per line
+LOG="${YTMS_LOG:-$HOME/.local/state/yt-music-sync.log}"
+# Extra discovery feeds. These need a logged-in session. WL is Watch Later and
+# LL is Liked videos. Comment out any you do not want mirrored.
+DISCOVERY_FEEDS=(
+  "https://www.youtube.com/feed/playlists"   # all your created/saved playlists
+  # "https://www.youtube.com/playlist?list=WL"   # Watch Later
+  # "https://www.youtube.com/playlist?list=LL"   # Liked videos
+)
+# Only auto-add discovered playlists whose URL matches this regex. It is set to
+# your own account's playlist prefix, so new playlists you create are mirrored
+# while playlists you saved from other channels are ignored. Set it empty to add
+# everything. Saved playlists from other channels go in playlists.txt by hand.
+DISCOVER_FILTER="${YTMS_DISCOVER_FILTER:-list=PLpfQ1K0J3dG}"
+# ----------------------------------------------------------------------------
+
+mkdir -p "$LIBRARY" "$(dirname "$LOG")"
+touch "$PLAYLISTS_FILE"
+
+log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "$LOG" >&2; }
+
+# Single instance only, since the systemd timer could overlap a long run.
+exec 9>"$LIBRARY/.sync.lock"
+if ! flock -n 9; then
+  log "another sync is already running; exiting."
+  exit 0
+fi
+
+COOKIES=(--cookies-from-browser "$BROWSER")
+
+# Shared yt-dlp options for the actual audio download.
+common_opts=(
+  "${COOKIES[@]}"
+  --ignore-errors                       # one bad video shouldn't kill the batch
+  --no-overwrites --continue
+  --retries 10 --fragment-retries 10
+  --concurrent-fragments 4
+  # Best audio, preferring native Opus so the next step is a lossless copy:
+  -f "bestaudio[acodec=opus]/bestaudio/best"
+  --extract-audio --audio-format opus --audio-quality 0
+  # Metadata + artwork that local players read:
+  --embed-metadata --add-metadata
+  --embed-thumbnail --convert-thumbnails jpg
+  --parse-metadata "%(release_year,upload_date>%Y)s:%(meta_date)s"
+)
+
+# --- discover your playlists and merge new ones into playlists.txt ----------
+discover() {
+  local feed url
+  for feed in "${DISCOVERY_FEEDS[@]}"; do
+    yt-dlp "${COOKIES[@]}" --flat-playlist --ignore-errors \
+      --print "%(url)s" "$feed" 2>>"$LOG" \
+    | grep -E 'list=' | grep -vE 'list=(RD|LL|WL)' \
+    | { [ -n "$DISCOVER_FILTER" ] && grep -E "$DISCOVER_FILTER" || cat; } || true
+  done | sort -u
+}
+
+merge_discovered() {
+  local found new=0 url existing
+  found="$(discover)"
+  [ -z "$found" ] && { log "discovery returned nothing (check login/cookies)."; return; }
+  # Existing URLs with comments and whitespace stripped, so a URL already
+  # present *with a # comment* is recognised and not re-appended.
+  existing="$(sed 's/#.*//' "$PLAYLISTS_FILE" | tr -d '[:blank:]' | grep -v '^$')"
+  while IFS= read -r url; do
+    [ -z "$url" ] && continue
+    if ! grep -qxF "$url" <<< "$existing"; then
+      printf '%s\n' "$url" >> "$PLAYLISTS_FILE"
+      existing="$existing"$'\n'"$url"
+      new=$((new+1))
+      log "discovered new playlist: $url"
+    fi
+  done <<< "$found"
+  log "discovery done: $new new playlist(s) added."
+}
+
+# --- download one playlist into its own folder ------------------------------
+sync_playlist() {
+  local url="$1" title folder
+  title="$(yt-dlp "${COOKIES[@]}" --flat-playlist --playlist-end 1 \
+            --print "%(playlist_title)s" "$url" 2>>"$LOG" | head -n1)"
+  [ -z "$title" ] && title="playlist_${url##*list=}"
+  # sanitise folder name
+  folder="$LIBRARY/$(printf '%s' "$title" | tr '/' '_' | tr -d '\000')"
+  mkdir -p "$folder"
+  log "syncing: $title"
+  yt-dlp "${common_opts[@]}" \
+    --download-archive "$folder/.archive.txt" \
+    -o "$folder/%(title)s [%(id)s].%(ext)s" \
+    --yes-playlist "$url" >>"$LOG" 2>&1
+}
+
+# ------------------------------- main ---------------------------------------
+log "=== yt-music-sync start (library: $LIBRARY) ==="
+
+if [ "${1:-}" = "--list" ]; then
+  log "discovered playlists:"
+  discover | tee -a "$LOG"
+  exit 0
+fi
+
+merge_discovered
+
+count=0
+while IFS= read -r line; do
+  line="${line%%#*}"                 # strip comments
+  line="$(printf '%s' "$line" | xargs)"   # trim whitespace
+  [ -z "$line" ] && continue
+  sync_playlist "$line"
+  count=$((count+1))
+done < "$PLAYLISTS_FILE"
+
+# Clean up metadata on any newly-downloaded tracks (already-tagged files are
+# skipped, so this is cheap on subsequent runs).
+if command -v yt-music-tag >/dev/null; then
+  log "tagging new tracks (MusicBrainz lookup)..."
+  yt-music-tag "$LIBRARY" >>"$LOG" 2>&1 || log "tagging step reported errors (non-fatal)."
+fi
+
+log "=== done: processed $count playlist(s) ==="

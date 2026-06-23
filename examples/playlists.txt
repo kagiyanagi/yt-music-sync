@@ -1,0 +1,13 @@
+# yt-music-sync: playlists to mirror locally.
+#
+# One YouTube playlist URL per line. Lines starting with # are ignored, and a
+# trailing "# comment" on a URL line is fine (used here to label playlists).
+#
+# Auto-discovery appends new playlists from your own account (those whose URL
+# matches YTMS_DISCOVER_FILTER, by default the prefix list=PLxxxx of your
+# channel; see README). It never removes lines, so a playlist you delete on
+# YouTube stays mirrored locally. To stop mirroring one, delete or comment out
+# its line here.
+#
+# Playlists saved from other channels are not auto-discovered. Add them by hand:
+# https://www.youtube.com/playlist?list=PLxxxxxxxxxxxxxxxxxxxxxxxxxxxx  # label

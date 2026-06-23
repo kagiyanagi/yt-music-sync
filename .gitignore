@@ -1,0 +1,6 @@
+# Nothing runtime-generated lives in the repo. The library, logs, archives, and
+# the user's playlists.txt all live under ~/Music and ~/.local, never here.
+*.log
+*.opus
+.sync.lock
+__pycache__/

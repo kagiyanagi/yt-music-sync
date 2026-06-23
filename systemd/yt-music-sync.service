@@ -1,0 +1,11 @@
+[Unit]
+Description=Mirror YouTube playlists to local Opus music library
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/yt-music-sync
+# Be gentle on the system; this is background work.
+Nice=10
+IOSchedulingClass=idle

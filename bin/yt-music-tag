@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""
+yt-music-tag: clean up YouTube-derived metadata in the local Opus library.
+
+For each .opus file it:
+  1. Cleans the title. It strips noise such as [slowed + reverb], (nightcore),
+     (lyrics), 「AMV」, [HD], (Official Video), (... remix/cover), and splits
+     "Artist - Title".
+  2. Looks the cleaned "Artist - Title" up in MusicBrainz. On a confident match
+     (a strong score and a matching artist name) it writes canonical artist,
+     title, album, and year, and embeds the real cover from the Cover Art
+     Archive.
+  3. Safe mode (default): if the match is not confident, it applies only the
+     cleaned title and the artist parsed from it, and leaves the album and art,
+     including the existing YouTube thumbnail, untouched. It never writes a
+     confidently wrong artist or album.
+
+The original YouTube title is always saved to the YTMS_YT_TITLE tag, so every
+change is reversible. Processed files are marked YTMS_TAGGED and skipped on
+re-runs unless --force is given.
+
+Usage:
+  yt-music-tag [PATHS...]      # default: the whole library (~/Music/YouTube)
+  yt-music-tag --dry-run       # show what it would do, write nothing
+  yt-music-tag --limit 15      # only the first 15 candidate files
+  yt-music-tag --force         # re-process already-tagged files
+"""
+import base64
+import difflib
+import os
+import re
+import sys
+import time
+
+import musicbrainzngs
+import requests
+from mutagen.oggopus import OggOpus
+from mutagen.flac import Picture
+
+LIBRARY = os.environ.get("YTMS_LIBRARY", os.path.expanduser("~/Music/YouTube"))
+CONTACT = os.environ.get("YTMS_CONTACT", "amanme9285@gmail.com")
+
+musicbrainzngs.set_useragent("yt-music-sync", "1.0", CONTACT)
+musicbrainzngs.set_rate_limit(True)  # auto-throttle to MusicBrainz's 1 req/sec
+
+# words that mark a bracket group as noise to be stripped
+NOISE = (
+    r"slowed|reverb|sped\s*up|spedup|nightcore|night\s*core|lyrics?|lyric\s*video|"
+    r"official|video|audio|visuali[sz]er|\bhd\b|\b4k\b|\b8d\b|bass\s*boost(ed)?|"
+    r"remix|cover|edit|version|extended|full|hq|color\s*coded|eng\s*sub|sub\s*indo|"
+    r"tiktok|loop(ed)?|\d+\s*hours?|\bm/?v\b|amv|live|performance|prod\.?|free|"
+    r"type\s*beat|karaoke|re-?upload|re-?work(ed)?|mashup|remaster(ed)?|"
+    r"music\s*video|with\s*lyrics|hour\s*loop|pitched"
+)
+BRACKETS = [("(", ")"), ("[", "]"), ("{", "}"), ("「", "」"), ("【", "】"), ("（", "）")]
+
+
+def clean_title(raw):
+    t = raw
+    # strip any bracketed group that contains a noise word
+    for lb, rb in BRACKETS:
+        pat = re.compile(re.escape(lb) + r"[^" + re.escape(lb + rb) + r"]*?" +
+                         re.escape(rb), re.IGNORECASE)
+        def drop(m):
+            return "" if re.search(NOISE, m.group(0), re.IGNORECASE) else m.group(0)
+        for _ in range(3):  # a few passes for nested/multiple groups
+            new = pat.sub(drop, t)
+            if new == t:
+                break
+            t = new
+    # superscript/decorative junk and stray brackets left behind
+    t = re.sub(r"[ᴴᴰ★☆♪♫🎵🎶|]+", " ", t)
+    t = re.sub(r"\(\s*\)|\[\s*\]|\{\s*\}", " ", t)
+    # drop a trailing free-text 3rd segment (e.g. a lyric snippet after 2nd " - ")
+    parts = re.split(r"\s[-–—]\s", t)
+    if len(parts) > 2:
+        t = parts[0] + " - " + parts[1]
+    t = re.sub(r"\s{2,}", " ", t).strip(" -–—_.|")
+    return t
+
+
+def split_sides(clean):
+    """Split 'A - B' into its two sides without assuming which is the artist.
+    Returns (left, right) or (clean, None) when there's no separator."""
+    m = re.split(r"\s[-–—]\s", clean, maxsplit=1)
+    if len(m) == 2 and 0 < len(m[0]) <= 60:
+        left = m[0].strip(" -–—_.")
+        right = m[1].strip(" -–—_.")
+        if left and right:
+            return left, right
+    return clean, None
+
+
+def ratio(a, b):
+    return difflib.SequenceMatcher(None, (a or "").lower().strip(),
+                                   (b or "").lower().strip()).ratio()
+
+
+def pick_release(rec):
+    """Choose the best release: prefer official album/single/EP, avoid
+    compilations, prefer the earliest dated one."""
+    rels = rec.get("release-list", [])
+    # the search result lacks release-group types; fetch them so we can tell
+    # a real album/single apart from a compilation.
+    rid = rec.get("id")
+    if rid:
+        try:
+            full = musicbrainzngs.get_recording_by_id(
+                rid, includes=["releases", "release-groups"])
+            rels = full["recording"].get("release-list", rels) or rels
+        except Exception:
+            pass
+    if not rels:
+        return None, None, None
+
+    def rank(rel):
+        rg = rel.get("release-group", {}) or {}
+        ptype = (rg.get("primary-type") or rel.get("type") or "").lower()
+        sec = rg.get("secondary-type-list") or []
+        sec = " ".join(sec).lower() if isinstance(sec, list) else str(sec).lower()
+        is_comp = "compilation" in sec or "live" in sec
+        is_main = ptype in ("album", "single", "ep")
+        date = rel.get("date", "") or ""
+        year = date[:4] if date[:4].isdigit() else "9999"
+        return (0 if is_main else 1, 1 if is_comp else 0, year)
+
+    rel = sorted(rels, key=rank)[0]
+    date = rel.get("date", "") or ""
+    year = date[:4] if date[:4].isdigit() else None
+    return rel.get("title"), year, rel.get("id")
+
+
+def _try(artist, title):
+    """Search one (artist, title) assignment; return a confident candidate
+    tuple (metric, canon_artist, canon_title, rec) or None."""
+    try:
+        res = musicbrainzngs.search_recordings(artist=artist, recording=title, limit=5)
+    except Exception as e:
+        sys.stderr.write(f"  MB error: {e}\n")
+        return None
+    best = None
+    for rec in res.get("recording-list", []):
+        score = int(rec.get("ext:score", "0"))
+        credit = rec.get("artist-credit", [])
+        ca = credit[0]["artist"]["name"] if credit and "artist" in credit[0] else ""
+        ct = rec.get("title", "")
+        ra, rt = ratio(artist, ca), ratio(title, ct)
+        if score >= 90 and ra >= 0.82 and rt >= 0.55:
+            metric = score / 100.0 + ra + rt
+            if best is None or metric > best[0]:
+                best = (metric, ca, ct, rec)
+    return best
+
+
+def mb_lookup(left, right):
+    """Try both orderings of 'left - right'. Return
+    (canon_artist, canon_title, album, year, release_id) on a confident match,
+    else None. A title with no separator is skipped, as it is too risky in
+    safe mode."""
+    if not right:
+        return None
+    cands = [c for c in (_try(left, right), _try(right, left)) if c]
+    if not cands:
+        return None
+    _, ca, ct, rec = max(cands, key=lambda c: c[0])
+    album, year, rid = pick_release(rec)
+    return ca, ct, album, year, rid
+
+
+def fetch_cover(release_id):
+    if not release_id:
+        return None
+    for size in ("front-500", "front-250"):
+        try:
+            r = requests.get(f"https://coverartarchive.org/release/{release_id}/{size}",
+                             timeout=20, headers={"User-Agent": f"yt-music-sync ( {CONTACT} )"})
+            if r.status_code == 200 and r.content:
+                return r.content
+        except Exception:
+            pass
+    return None
+
+
+def set_cover(audio, jpg_bytes):
+    pic = Picture()
+    pic.type = 3
+    pic.mime = "image/jpeg"
+    pic.desc = "Cover (front)"
+    pic.data = jpg_bytes
+    audio["metadata_block_picture"] = [base64.b64encode(pic.write()).decode("ascii")]
+
+
+def first(audio, key):
+    v = audio.get(key)
+    return v[0] if v else ""
+
+
+def process(path, dry_run, force):
+    try:
+        audio = OggOpus(path)
+    except Exception as e:
+        sys.stderr.write(f"skip (not opus?): {path} ({e})\n")
+        return "error"
+    if first(audio, "ytms_tagged") and not force:
+        return "skip"
+
+    raw_title = first(audio, "title") or os.path.splitext(os.path.basename(path))[0]
+    raw_title = re.sub(r"\s*\[[A-Za-z0-9_-]{11}\]$", "", raw_title)  # strip [videoid]
+    yt_backup = first(audio, "ytms_yt_title") or raw_title
+
+    clean = clean_title(raw_title)
+    left, right = split_sides(clean)
+    mb = mb_lookup(left, right)
+
+    label = os.path.relpath(path, LIBRARY)
+    if mb:
+        c_artist, c_title, album, year, rid = mb
+        cover = fetch_cover(rid)
+        tag = "mb"
+        print(f"[MB ] {label}\n      -> {c_artist} - {c_title}"
+              f"{'  /  ' + album if album else ''}{'  (' + year + ')' if year else ''}"
+              f"{'  +cover' if cover else ''}")
+        if not dry_run:
+            audio["title"] = [c_title]
+            audio["artist"] = [c_artist]
+            if album:
+                audio["album"] = [album]
+            if year:
+                audio["date"] = [year]
+            if cover:
+                set_cover(audio, cover)
+    else:
+        # Not confident: clean the title only and do not guess the artist,
+        # because the A - B order is ambiguous. Keep the existing artwork.
+        tag = "clean"
+        print(f"[cln] {label}\n      -> {clean}   (title cleaned; artist and art left as is)")
+        if not dry_run:
+            audio["title"] = [clean]
+
+    if not dry_run:
+        audio["ytms_yt_title"] = [yt_backup]
+        audio["ytms_tagged"] = [tag]
+        audio.save()
+    return tag
+
+
+def main():
+    args = sys.argv[1:]
+    dry_run = "--dry-run" in args
+    force = "--force" in args
+    limit = None
+    if "--limit" in args:
+        limit = int(args[args.index("--limit") + 1])
+    paths = [a for a in args if not a.startswith("--") and a.isascii() and os.path.exists(a)]
+    # drop the --limit value from positional paths
+    if limit is not None:
+        paths = [p for p in paths if p != str(limit)]
+    roots = paths or [LIBRARY]
+
+    files = []
+    for root in roots:
+        if os.path.isfile(root):
+            files.append(root)
+        else:
+            for dp, _, fns in os.walk(root):
+                for fn in sorted(fns):
+                    if fn.endswith(".opus"):
+                        files.append(os.path.join(dp, fn))
+    files.sort()
+
+    counts = {"mb": 0, "clean": 0, "skip": 0, "error": 0}
+    done = 0
+    for f in files:
+        if limit is not None and done >= limit:
+            break
+        # peek to honour --limit only over files we'd actually touch
+        try:
+            if not force and OggOpus(f).get("ytms_tagged"):
+                counts["skip"] += 1
+                continue
+        except Exception:
+            counts["error"] += 1
+            continue
+        res = process(f, dry_run, force)
+        counts[res] = counts.get(res, 0) + 1
+        done += 1
+
+    print(f"\n{'DRY-RUN ' if dry_run else ''}done: "
+          f"MusicBrainz matches: {counts['mb']}, cleaned-only: {counts['clean']}, "
+          f"skipped (already tagged): {counts['skip']}, errors: {counts['error']}")
+
+
+if __name__ == "__main__":
+    main()

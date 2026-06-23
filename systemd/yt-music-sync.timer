@@ -1,0 +1,11 @@
+[Unit]
+Description=Run yt-music-sync periodically
+
+[Timer]
+# First run ~3 min after boot/login, then every 6 hours.
+OnBootSec=3min
+OnUnitActiveSec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
